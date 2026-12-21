@@ -1,0 +1,54 @@
+name: VM monitoring lab
+on:
+  push:
+    paths: ['.github/workflows/monitor-vm.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  monitor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Monitor a temporary Linux host
+        run: |
+          set -euo pipefail
+          cat > /tmp/prom.yml <<'EOF'
+          global:
+            scrape_interval: 5s
+          scrape_configs:
+            - job_name: prometheus
+              static_configs:
+                - targets: ['127.0.0.1:9090']
+            - job_name: node
+              static_configs:
+                - targets: ['127.0.0.1:9100']
+            - job_name: cadvisor
+              static_configs:
+                - targets: ['127.0.0.1:18080']
+          EOF
+          docker run -d --name node --network host --pid host -v /:/host:ro,rslave quay.io/prometheus/node-exporter:v1.10.2 --path.rootfs=/host --web.listen-address=127.0.0.1:9100
+          docker run -d --name cadvisor --network host -v /:/rootfs:ro -v /sys:/sys:ro -v /var/lib/docker:/var/lib/docker:ro ghcr.io/google/cadvisor:v0.60.4 --listen_ip=127.0.0.1 --port=18080
+          docker run -d --name prometheus --network host -v /tmp/prom.yml:/etc/prometheus/prometheus.yml:ro prom/prometheus:v3.13.5 --config.file=/etc/prometheus/prometheus.yml --web.listen-address=127.0.0.1:9090
+          docker run -d --name monitoring-demo --network none --cpus=0.5 --memory=128m python:3.12-slim python -c 'import time; time.sleep(240)'
+          sleep 18
+          python3 -u - <<'PY'
+          import time, requests, subprocess
+          def q(expr):
+              r=requests.get('http://127.0.0.1:9090/api/v1/query',params={'query':expr},timeout=5).json()['data']['result']
+              return {s['metric'].get('job','avg'):round(float(s['value'][1]),4) for s in r}
+          def sample(label):
+              print(label,q('up'),q('100*(1-avg(rate(node_cpu_seconds_total{job="node",mode="idle"}[25s])))'),q('100*(1-node_memory_MemAvailable_bytes/node_memory_MemTotal_bytes)'))
+              subprocess.run(['docker','stats','--no-stream','--format','{{.Name}} {{.CPUPerc}} {{.MemUsage}}','monitoring-demo'],check=True)
+          sample('baseline')
+          subprocess.run(['docker','exec','-d','monitoring-demo','python','-c','import time; buf=bytearray(48*1024*1024); end=time.monotonic()+42\nwhile time.monotonic()<end: pass'],check=True)
+          time.sleep(26)
+          sample('load')
+          subprocess.run(['docker','stop','node'],check=True)
+          time.sleep(12)
+          print('offline',q('up'))
+          subprocess.run(['docker','start','node'],check=True)
+          time.sleep(15)
+          sample('recovery')
+          assert q('up').get('node')==1
+          PY
