@@ -21,7 +21,7 @@ spec:
               set -e
               printf 'version=%s\n' "$APP_VERSION" > /usr/share/nginx/html/index.html
               exec nginx -g 'daemon off;'
-          env: [{name: APP_VERSION, value: "1.0.0"}]
+          env: [{name: APP_VERSION, value: "1.1.0"}]
           ports: [{containerPort: 80}]
           readinessProbe:
             httpGet: {path: /, port: 80}
