@@ -1,0 +1,60 @@
+name: GitOps integration
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/verify.yml']
+permissions:
+  contents: read
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Create isolated cluster
+        run: |
+          set -euxo pipefail
+          curl -fsSL https://github.com/k3d-io/k3d/releases/download/v5.8.3/k3d-linux-amd64 -o /tmp/k3d
+          chmod +x /tmp/k3d
+          /tmp/k3d cluster create devops15 --servers 1 --agents 0 --api-port 127.0.0.1:6550 --k3s-arg '--disable=traefik@server:0' --k3s-arg '--disable=servicelb@server:0' --wait
+          kubectl config current-context
+          kubectl get nodes
+      - name: Install Argo CD and validate manifests
+        run: |
+          set -euxo pipefail
+          kubectl create namespace argocd
+          kubectl create namespace devops-demo
+          kubectl create namespace devops16
+          kubectl -n argocd apply --server-side --force-conflicts -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.1/manifests/install.yaml
+          kubectl -n argocd rollout status deployment/argocd-repo-server --timeout=210s
+          kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=210s
+          kubectl -n devops-demo apply --dry-run=server -f k8s/
+          git clone --depth 1 https://github.com/swame27/devops-gitops-exam.git /tmp/exam
+          kubectl -n devops16 apply --dry-run=server -f /tmp/exam/k8s/
+          kubectl apply -f argocd/application.yml -f /tmp/exam/argocd/application.yml
+      - name: Check both releases and self-healing
+        run: |
+          set -euo pipefail
+          for pair in devops-demo:demo-web devops16:exam-web; do
+            ns=$(cut -d: -f1 <<<"$pair")
+            app=$(cut -d: -f2 <<<"$pair")
+            kubectl -n argocd wait --for=jsonpath='{.status.sync.status}'=Synced applications.argoproj.io/"$app" --timeout=210s
+            kubectl -n argocd wait --for=jsonpath='{.status.health.status}'=Healthy applications.argoproj.io/"$app" --timeout=180s
+            kubectl -n argocd get applications.argoproj.io "$app" -o custom-columns=NAME:.metadata.name,SYNC:.status.sync.status,HEALTH:.status.health.status,SHA:.status.sync.revision
+            kubectl -n "$ns" get deploy,rs,pods,svc
+            kubectl -n "$ns" exec deploy/demo-web -- wget -qO- http://demo-web/
+            kubectl -n "$ns" scale deployment/demo-web --replicas=1
+            kubectl -n "$ns" get deployment demo-web
+            kubectl -n "$ns" wait --for=jsonpath='{.spec.replicas}'=2 deployment/demo-web --timeout=155s
+            kubectl -n "$ns" rollout status deployment/demo-web --timeout=100s
+            kubectl -n "$ns" get deployment demo-web
+            kubectl -n argocd get applications.argoproj.io "$app" -o custom-columns=NAME:.metadata.name,SHA:.status.sync.revision
+          done
+      - name: Diagnostic events
+        if: failure()
+        run: |
+          kubectl get pods -A
+          kubectl -n argocd get applications.argoproj.io -o yaml | tail -100
+          kubectl get events -A --sort-by=.lastTimestamp | tail -30
